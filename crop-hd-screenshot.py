@@ -1,5 +1,4 @@
 import argparse
-import os
 from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox
@@ -15,7 +14,10 @@ def parse_args():
     parser.add_argument("--out", default="", help="输出目录，默认使用输入图片所在目录")
     parser.add_argument("--prefix", default="", help="输出文件名前缀，默认使用输入图片文件名")
     parser.add_argument("--dpi", type=int, default=300, help="PDF 内嵌图片按多少 DPI 计算页面尺寸，默认 300")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.dpi <= 0:
+        parser.error("--dpi 必须大于 0")
+    return args
 
 
 class CropApp:
@@ -145,7 +147,7 @@ class CropApp:
         png_path = self.out_dir / f"{base}.png"
         pdf_path = self.out_dir / f"{base}.pdf"
 
-        crop.save(png_path)
+        crop.save(png_path, dpi=(self.dpi, self.dpi))
         page_w = crop_w * 72 / self.dpi
         page_h = crop_h * 72 / self.dpi
         c = pdf_canvas.Canvas(str(pdf_path), pagesize=(page_w, page_h))
@@ -164,7 +166,7 @@ def main():
     args = parse_args()
     image_path = Path(args.image)
     if not image_path.exists():
-        raise FileNotFoundError(f"找不到输入图片：{image_path}")
+        raise SystemExit(f"找不到输入图片：{image_path}")
 
     root = tk.Tk()
     CropApp(root, image_path, args.out, args.prefix, args.dpi)

@@ -38,7 +38,7 @@ function parseArgs(argv) {
     outDir: path.join(__dirname, 'output', 'hd-screenshots'),
     // 登录态存储到本机用户目录，避免意外把 Cookies 随截图工具压缩包分享出去。
     profileDir: path.join(process.env.LOCALAPPDATA || path.join(__dirname, '.local'), 'HDWebScreenshotAssistant', 'browser-profile'),
-    once: '', headless: false, browser: 'auto', selfTest: false,
+    once: '', headless: false, browser: 'auto', selfTest: false, help: false,
   };
   for (const item of argv.slice(2)) {
     if (item.startsWith('--url=')) args.url = item.slice(6);
@@ -51,7 +51,8 @@ function parseArgs(argv) {
     else if (item.startsWith('--browser=')) args.browser = item.slice(10).toLowerCase();
     else if (item === '--headless') args.headless = true;
     else if (item === '--self-test') args.selfTest = true;
-    else if (!item.startsWith('--')) args.url = item;
+    else if (item === '--help' || item === '-h') args.help = true;
+    else if (!item.startsWith('-')) args.url = item;
     else throw new Error(`未知参数: ${item}`);
   }
   if (!Number.isInteger(args.width) || args.width < 400 || args.width > 4000) throw new Error('浏览器宽度需在 400–4000 之间');
@@ -61,6 +62,18 @@ function parseArgs(argv) {
   if (!['auto', 'chrome', 'msedge', 'chromium'].includes(args.browser)) throw new Error('无效 --browser 参数');
   return args;
 }
+
+const HELP_TEXT = `用法：node hd-screenshot-assistant.js [网址] [选项]
+
+  --url=网址            启动后打开的网页（省略则在控制台询问）
+  --dpr=1..5            整页 PNG 的期望高清倍率，默认 4
+  --width= --height=    固定浏览器视口；省略则最大化并自适应显示器
+  --out=目录            截图保存目录
+  --profile=目录        浏览器登录状态保存目录
+  --browser=            auto | chrome | msedge | chromium
+  --once=               viewport | full | pdf | pdf-vector | pdf-full | both，导出一次后退出
+  --headless            不显示浏览器窗口（配合 --once 使用）
+  --help                显示本说明`;
 
 function ask(question) {
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
@@ -72,7 +85,7 @@ async function obtainUrl(args) {
   if (!process.stdin.isTTY) return normalizeUrl('');
   console.log('');
   console.log('╔════════════════════════════════════════════════╗');
-  console.log('║         通用高清网页截图助手 · v2.1          ║');
+  console.log('║         通用高清网页截图助手 · v2.2          ║');
   console.log('╚════════════════════════════════════════════════╝');
   console.log('每次启动都可以输入不同的网站；直接回车打开瞳序。');
   console.log(`默认网址：${DEFAULT_URL}`);
@@ -149,7 +162,8 @@ async function frameContentBounds(frame) {
         const painted = (style.backgroundColor !== 'rgba(0, 0, 0, 0)' && style.backgroundColor !== 'transparent')
           || style.backgroundImage !== 'none' || border || style.boxShadow !== 'none';
         const media = /^(IMG|VIDEO|CANVAS|SVG|IFRAME|INPUT|BUTTON|SELECT|TEXTAREA)$/.test(element.tagName.toUpperCase());
-        if (painted || media) add(rect, painted || media);
+        const component = Boolean(element.shadowRoot) || element.tagName.includes('-');
+        if (painted || media || component) add(rect, true);
       }
     }
     return {
@@ -266,7 +280,9 @@ async function metrics(page, args) {
         const painted = (style.backgroundColor !== 'rgba(0, 0, 0, 0)' && style.backgroundColor !== 'transparent')
           || style.backgroundImage !== 'none' || border || style.boxShadow !== 'none';
         const media = /^(IMG|VIDEO|CANVAS|SVG|IFRAME|INPUT|BUTTON|SELECT|TEXTAREA)$/.test(element.tagName.toUpperCase());
-        if (painted || media) addBox(rect, painted || media, isViewportPinned(element));
+        // 影子 DOM（Web Component）内部无法遍历，用宿主元素外框防止整页截图裁掉组件内容。
+        const component = Boolean(element.shadowRoot) || element.tagName.includes('-');
+        if (painted || media || component) addBox(rect, true, isViewportPinned(element));
       }
     }
 
@@ -333,24 +349,28 @@ function chooseCaptureDpr(cssW, cssH, preferred, maxPixels=MAX_PIXELS) {
 
 function overlayScript(dpr, secret = '') {
   return `(() => {
+    // 必须在网页自身脚本运行之前取得并锁定绑定，否则网页可替换 __hdCapture 等函数窃取令牌。
+    const handlers = {capture: window.__hdCapture, snapshot: window.__hdSnapshot, vector: window.__hdVector, active: window.__hdActive};
+    if (window.top === window) for (const name of ['__hdCapture','__hdSnapshot','__hdVector','__hdActive']) {
+      if (typeof window[name] !== 'function') continue;
+      try { Object.defineProperty(window, name, {value: window[name], writable: false, configurable: false}); } catch {}
+    }
     const mount = () => {
     if (window.__HD_DISABLE_OVERLAY__ === true) return;
     if (window.top !== window || !document.documentElement || document.getElementById('hd-assistant-root')) return;
     const trustedToken = ${JSON.stringify(secret)};
-    const handlers = {capture: window.__hdCapture, snapshot: window.__hdSnapshot, vector: window.__hdVector};
     const invoke = (which, opts = {}) => handlers[which]({...opts, __hdToken: trustedToken});
     const root = document.createElement('div'); root.id='hd-assistant-root';
     root.style.cssText='position:fixed;top:66px;right:16px;z-index:2147483647;max-width:370px;background:rgba(255,255,255,.97);padding:8px;border:1px solid #94a3b8;border-radius:12px;box-shadow:0 10px 28px #0003;display:flex;gap:5px;flex-wrap:wrap;align-items:center;font:13px system-ui,sans-serif;color:#0f172a';
     const label=document.createElement('span');label.textContent='截图 · 自适应';label.style.cssText='font-weight:700;padding:5px';root.append(label);
     const status=document.createElement('span');status.style.cssText='width:100%;font:11px system-ui;color:#64748b';status.textContent='截图自动隐藏工具条 · 文件保存到 output 目录';
+    const showSaved=r=>{status.textContent=(r.filePaths?.length>1?'已保存 '+r.filePaths.length+' 张：':'已保存：')+
+      (r.filePath||r.companionPngPath||'完成')+(r.effectiveDpr?' · 实际输出倍率 ×'+r.effectiveDpr:'');};
     const makeBtn=(name, act, title)=>{
       const b=document.createElement('button');b.type='button';b.textContent=name;b.title=title||name;
       b.style.cssText='background:#1659c5;border:0;color:white;border-radius:7px;padding:7px 9px;font:12px system-ui;cursor:pointer';
-      b.addEventListener('click',async(e)=>{e.preventDefault();e.stopPropagation();b.disabled=true;const old=b.textContent;b.textContent='保存中';
-        try {const r=await act(); status.textContent=(r.filePaths?.length>1?'已保存 '+r.filePaths.length+' 张：':'已保存：')+
-          (r.filePath||r.companionPngPath||'完成')+
-          (r.effectiveDpr?' · 实际输出倍率 ×'+r.effectiveDpr:'');
-        b.textContent='完成';}
+      b.addEventListener('click',async(e)=>{e.preventDefault();e.stopPropagation();if(!e.isTrusted)return;b.disabled=true;const old=b.textContent;b.textContent='保存中';
+        try {showSaved(await act());b.textContent='完成';}
         catch(err){status.textContent='失败：'+err.message;b.textContent='失败';console.error(err);}
         setTimeout(()=>{b.textContent=old;b.disabled=false},1400);
       });root.append(b);return b;
@@ -368,7 +388,8 @@ function overlayScript(dpr, secret = '') {
       mask.addEventListener('pointermove',e=>{if(!pressed)return; const x=Math.min(sx,e.clientX),y=Math.min(sy,e.clientY),w=Math.abs(sx-e.clientX),h=Math.abs(sy-e.clientY);
         Object.assign(box.style,{display:'block',left:x+'px',top:y+'px',width:w+'px',height:h+'px'});
       });
-      mask.addEventListener('pointerup',e=>{if(!pressed)return;pressed=false;const rect={x:Math.round(Math.min(sx,e.clientX)),y:Math.round(Math.min(sy,e.clientY)),width:Math.round(Math.abs(sx-e.clientX)),height:Math.round(Math.abs(sy-e.clientY))};cleanup();
+      mask.addEventListener('pointercancel',()=>{cleanup();reject(new Error('框选取消'))});
+      mask.addEventListener('pointerup',e=>{if(!pressed)return;pressed=false;const ex=Math.max(0,Math.min(window.innerWidth,e.clientX)),ey=Math.max(0,Math.min(window.innerHeight,e.clientY));const rect={x:Math.round(Math.min(sx,ex)),y:Math.round(Math.min(sy,ey)),width:Math.round(Math.abs(sx-ex)),height:Math.round(Math.abs(sy-ey))};cleanup();
         if(rect.width<20||rect.height<20)reject(new Error('选区太小'));else resolve(rect);
       });
     });
@@ -384,13 +405,19 @@ function overlayScript(dpr, secret = '') {
     root.append(hide);root.append(status);document.documentElement.append(root);
     if(!window.__HD_SHOT_HOTKEY_SET__){window.__HD_SHOT_HOTKEY_SET__=true;
       window.addEventListener('keydown',async(e)=>{
+        if(!e.isTrusted||e.repeat)return;
         const hot=(e.altKey&&e.shiftKey)||(e.ctrlKey&&e.altKey);if(!hot)return;
         let work=null;
         if(e.code==='KeyS')work=()=>invoke('capture', {});
         else if(e.code==='KeyF')work=()=>invoke('capture', {fullPage:true});
         else if(e.code==='KeyP')work=()=>invoke('snapshot', {});
-        if(work){e.preventDefault();try{await work()}catch(err){console.error('[截图失败]',err)}}
+        if(work){e.preventDefault();status.textContent='保存中…';try{showSaved(await work())}catch(err){status.textContent='失败：'+err.message;console.error('[截图失败]',err)}}
       },true);
+      // 告知控制台用户正在操作哪个标签页，使控制台命令截到正确页面。
+      let lastActive=0;
+      const reportActive=e=>{if(!e.isTrusted||!handlers.active||Date.now()-lastActive<500)return;lastActive=Date.now();
+        Promise.resolve(handlers.active({__hdToken:trustedToken})).catch(()=>{});};
+      for(const type of ['pointermove','pointerdown','keydown','wheel'])window.addEventListener(type,reportActive,{capture:true,passive:true});
     }
     };
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mount, {once: true});
@@ -422,103 +449,13 @@ async function hiddenToolbar(page, action) {
   }
 }
 
-// 校对浏览器实际渲染像素，识别右侧/底部与页面背景一致的连续空白区域。
-// 与 DOM 内容边界互补：一些网站会绘制铺满视口的外层壳，DOM 检测无法判断其是否有真实内容。
-// 为避免裁掉用户想要的内容，只在空白比例显著且边缘背景稳定时修剪；任何异常都保留原区域。
-async function renderedContentBounds(page) {
-  let previous = null;
-  try {
-    previous = await page.evaluate(() => {
-      const el = document.getElementById('hd-assistant-root');
-      if (!el) return null;
-      const old = el.style.visibility;
-      el.style.visibility = 'hidden';
-      return old;
-    }).catch(() => null);
-    const preview = await page.screenshot({
-      type: 'png', fullPage: false, scale: 'css',
-      animations: 'disabled', caret: 'hide', timeout: 30000,
-    });
-    return await page.evaluate(async base64 => {
-      const image = new Image();
-      image.src = 'data:image/png;base64,' + base64;
-      await image.decode();
-      const width = image.naturalWidth, height = image.naturalHeight;
-      if (width < 400 || height < 300) return null;
-      const canvas = document.createElement('canvas');
-      canvas.width = width; canvas.height = height;
-      const context = canvas.getContext('2d', {willReadFrequently:true});
-      if (!context) return null;
-      context.drawImage(image, 0, 0);
-      const rgba = context.getImageData(0, 0, width, height).data;
-      canvas.width = 0; canvas.height = 0;
-      const differs = (offsetA, offsetB) =>
-        Math.abs(rgba[offsetA]-rgba[offsetB]) > 9 ||
-        Math.abs(rgba[offsetA+1]-rgba[offsetB+1]) > 9 ||
-        Math.abs(rgba[offsetA+2]-rgba[offsetB+2]) > 9;
-      // 使用同行/同列背景而非固定白色；支持浅灰、深色主题。
-      // 对边缘背景取靠内侧 12px，避开系统滚动条和截图最外侧锯齿。
-      const referenceX = width - 12, referenceY = height - 12;
-      let right = width, bottom = height;
-      const stepY = Math.max(4, Math.round(height/150));
-      const ySamples = [];
-      for (let y=14; y<height-14; y+=stepY) ySamples.push(y);
-      const xActive = x => {
-        let mismatches=0;
-        for (const y of ySamples) {
-          const offset=(y*width+x)*4, reference=(y*width+referenceX)*4;
-          if (differs(offset,reference)) mismatches++;
-        }
-        return mismatches / ySamples.length > 0.16;
-      };
-      for (let x=width-18; x>=0; x-=2) {
-        if (xActive(x) && xActive(Math.max(0,x-2))) {right=Math.min(width,x+14);break;}
-      }
-      // 只删除明显的空白，忽略极窄留白或边缘的阴影。
-      if (width-right < Math.max(28, Math.ceil(width*0.04))) right=width;
-      const stepX=Math.max(4,Math.round(right/150));
-      const xSamples=[];
-      for(let x=14; x<right-14; x+=stepX) xSamples.push(x);
-      if (xSamples.length) {
-        const yActive = y => {
-          let mismatches=0;
-          for(const x of xSamples) {
-            if (differs((y*width+x)*4,(referenceY*width+x)*4)) mismatches++;
-          }
-          return mismatches/xSamples.length > 0.18;
-        };
-        for(let y=height-18;y>=0;y-=2) {
-          if(yActive(y)&&yActive(Math.max(0,y-2))) {bottom=Math.min(height,y+14);break;}
-        }
-      }
-      if(height-bottom < Math.max(24,Math.ceil(height*0.04))) bottom=height;
-      // 不接受大幅裁剪：这类页面可能有画布、纹理背景或未渲染的内容。
-      if (right < width*0.5) right=width;
-      if (bottom < height*0.5) bottom=height;
-      return {width,height,right,bottom};
-    }, preview.toString('base64'));
-  } catch(err) {
-    console.warn('像素边界检测未完成，保留原截图范围：'+String(err.message||err).slice(0,120));
-    return null;
-  } finally {
-    if (previous !== null) await page.evaluate(value => {
-      const el=document.getElementById('hd-assistant-root');
-      if(el) el.style.visibility=value;
-    },previous).catch(()=>{});
-  }
-}
-
 // 高倍 CDP 截图可能在 Chrome Ctrl+滚轮缩放后产生“尺寸正确、画面错位”。
 // 以 Playwright 的可见画面为基准比较缩略图；若两者不一致则保留原生像素，
 // 不将错误画面放大后写入 Word / PDF。
 async function compareRenderedImages(page, baseline, candidate) {
   return page.evaluate(async ({baseline,candidate}) => {
-    const decode = async data => {
-      const img = new Image();
-      img.src = 'data:image/png;base64,' + data;
-      await img.decode();
-      return img;
-    };
+    // createImageBitmap 不受网页 CSP 的 img-src 限制；data: 图片在严格 CSP 网站会解码失败。
+    const decode = data => createImageBitmap(new Blob([Uint8Array.from(atob(data), c => c.charCodeAt(0))], {type:'image/png'}));
     const a = await decode(baseline);
     const b = await decode(candidate);
     const sw=48,sh=32;
@@ -594,10 +531,9 @@ async function playwrightReference(page, {x=0,y=0,width,height,full=false,viewpo
   if(x===0 && y===0 && Math.abs(width-viewW)<1 && Math.abs(height-viewH)<1)
     return viewportPng;
   const result=await page.evaluate(async ({data,x,y,width,height,viewW,viewH})=>{
-    const img=new Image();
-    img.src='data:image/png;base64,'+data;
-    await img.decode();
-    const sx=img.naturalWidth/viewW,sy=img.naturalHeight/viewH;
+    // 同上：避免 data: 图片被网页 CSP 拦截导致框选失败。
+    const img=await createImageBitmap(new Blob([Uint8Array.from(atob(data),c=>c.charCodeAt(0))],{type:'image/png'}));
+    const sx=img.width/viewW,sy=img.height/viewH;
     const canvas=document.createElement('canvas');
     canvas.width=Math.max(1,Math.round(width*sx));
     canvas.height=Math.max(1,Math.round(height*sy));
@@ -614,19 +550,17 @@ async function captureBuffer(page, args, options={}) {
   // 浏览器页面缩放会改变 CSS 可视区，即便物理窗口宽高没有变化。
   // 不再用 Playwright 的固定 viewportSize（物理布局配置）限制用户框选。
   const viewport = {width:sizes.viewportWidth,height:sizes.viewportHeight};
-  const regionRequested = options.rect && Number.isFinite(Number(options.rect.width)) ? {
-    x: Math.max(0, Math.floor(Number(options.rect.x)||0)),
-    y: Math.max(0, Math.floor(Number(options.rect.y)||0)),
-    width: Math.ceil(Number(options.rect.width)),
-    height: Math.ceil(Number(options.rect.height)),
-  } : null;
-  // 框选使用浏览器可视区坐标，严格限制到可见边界。
-  const region = regionRequested ? {
-    x: Math.min(regionRequested.x, viewport.width - 1),
-    y: Math.min(regionRequested.y, viewport.height - 1),
-    width: Math.min(regionRequested.width, viewport.width - regionRequested.x),
-    height: Math.min(regionRequested.height, viewport.height - regionRequested.y),
-  } : null;
+  // 框选使用浏览器可视区坐标，与可见范围求交集；超出左/上边缘的部分同样要从宽高中扣除。
+  let region = null;
+  if (options.rect && Number.isFinite(Number(options.rect.width))) {
+    const left = Number(options.rect.x)||0, top = Number(options.rect.y)||0;
+    const x = Math.max(0, Math.floor(left)), y = Math.max(0, Math.floor(top));
+    region = {
+      x, y,
+      width: Math.min(viewport.width, Math.ceil(left + Number(options.rect.width))) - x,
+      height: Math.min(viewport.height, Math.ceil(top + Number(options.rect.height))) - y,
+    };
+  }
   const docRect=options.documentRect||null; // 内部使用：超长页面分段截图，文档坐标
   const full = Boolean(options.fullPage) && !region && !docRect;
   const startX = docRect ? docRect.x : full ? 0 : sizes.scrollX + (region ? region.x : 0);
@@ -640,8 +574,6 @@ async function captureBuffer(page, args, options={}) {
     ? Math.min(requestedWidth, sizes.contentWidth - startX) : requestedWidth;
   let cssHeight = canTrim && sizes.contentHeight > startY
     ? Math.min(requestedHeight, sizes.contentHeight - startY) : requestedHeight;
-  // 普通当前屏进一步排除网站未使用的纯色边缘。
-  // 框选按用户坐标原样输出；整页仍以页面/DOM边界为准。
   if (!Number.isFinite(cssWidth) || !Number.isFinite(cssHeight) || cssWidth < 1 || cssHeight < 1)
     throw new Error('截图区域无效，框选范围必须在浏览器可视区域内');
 
@@ -684,56 +616,34 @@ async function captureBuffer(page, args, options={}) {
   const client = await page.context().newCDPSession(page);
   let buffer;
   try {
+    // CDP 的 clip 以缩放后的 DIP 为单位，而 metrics() 得到的是 CSS 像素。
+    // 不换算时，Chrome 页面缩放 150% 只会截到整页左上角的 2/3。
+    const layout = await client.send('Page.getLayoutMetrics');
+    const pageZoom = layout.cssVisualViewport?.zoom || layout.visualViewport?.zoom || 1;
     // Measure the screenshot surface itself. window.devicePixelRatio also
     // changes with browser zoom, while CDP's base output scale does not.
     const probeWidth = Math.min(64, viewport.width);
     const probeHeight = Math.min(64, viewport.height);
     const probe = await client.send('Page.captureScreenshot', {
       format:'png', fromSurface:true, captureBeyondViewport:true,
-      clip:{x:sizes.scrollX,y:sizes.scrollY,width:probeWidth,height:probeHeight,scale:1}
+      clip:{x:sizes.scrollX*pageZoom,y:sizes.scrollY*pageZoom,width:probeWidth,height:probeHeight,scale:1}
     });
     const probePixel = pngSize(Buffer.from(probe.data, 'base64'));
     const surfaceScale = (probePixel.width/probeWidth + probePixel.height/probeHeight)/2;
     if (!Number.isFinite(surfaceScale) || surfaceScale <= 0) throw new Error('无法校准浏览器截图倍率');
-    const captureScale = effectiveDpr / surfaceScale;
+    const captureScale = effectiveDpr / (surfaceScale * pageZoom);
     const shot = await client.send('Page.captureScreenshot', {
       format:'png', fromSurface:true, captureBeyondViewport:true,
-      clip:{...clip, scale:captureScale}
+      clip:{x:clip.x*pageZoom,y:clip.y*pageZoom,width:clip.width*pageZoom,height:clip.height*pageZoom,scale:captureScale}
     });
     buffer = Buffer.from(shot.data, 'base64');
   } finally { await client.detach().catch(()=>{}); }
-  let pixel=pngSize(buffer);
+  const pixel=pngSize(buffer);
   const expectedW=Math.round(cssWidth*effectiveDpr),expectedH=Math.round(cssHeight*effectiveDpr);
-  let qualityDpr=effectiveDpr;
-  let captureMethod='cdp-verified';
-  const sizeMatches=Math.abs(pixel.width-expectedW)<=Math.max(4,expectedW*.025)
-    && Math.abs(pixel.height-expectedH)<=Math.max(4,expectedH*.025);
-  // 普通当前屏与框选必须与浏览器真实可见内容相符，不能只检查 PNG 尺寸。
-  // 长页面分段模式沿用单独的整页坐标处理，不做额外大图解码。
-  if(!full && !docRect){
-    const referenceOptions={x:region?region.x:0,y:region?region.y:0,
-      width:cssWidth,height:cssHeight,viewportWidth:viewport.width,viewportHeight:viewport.height};
-    let reference=null;
-    try{reference=await playwrightReference(page,referenceOptions,'css');}
-    catch(err){console.warn('截图参考帧不可用，使用原生浏览器截图：'+err.message);}
-    let aligned=false;
-    if(reference&&sizeMatches) {
-      try{aligned=await compareRenderedImages(page,reference,buffer);}
-      catch(err){console.warn('截图画面对齐校验失败：'+err.message);}
-    }
-    if(!aligned){
-      // 该路径由 Chromium/Playwright 处理缩放、滚动以及多显示器 DPI。
-      // 不做人工插值放大，避免错误图像伪装成“4倍高清”。
-      buffer=await playwrightReference(page,referenceOptions,'device');
-      pixel=pngSize(buffer);
-      qualityDpr=Math.round(pixel.width/cssWidth*100)/100;
-      captureMethod='playwright-native';
-      console.warn(`[已自动纠偏] 高倍截图与当前网页不一致，已保存原生清晰截图 ${pixel.width}×${pixel.height}，实际倍率 ×${qualityDpr}`);
-    }
-  }else if(!sizeMatches) {
+  if(Math.abs(pixel.width-expectedW)>Math.max(4,expectedW*.025)
+    || Math.abs(pixel.height-expectedH)>Math.max(4,expectedH*.025))
     throw new Error(`截图尺寸异常：实际 ${pixel.width}×${pixel.height}，预期约 ${expectedW}×${expectedH}`);
-  }
-  return {buffer,cssWidth,cssHeight,pixel,full,region,zoom:sizes.zoom,effectiveDpr:qualityDpr,captureMethod};
+  return {buffer,cssWidth,cssHeight,pixel,full,region,zoom:sizes.zoom,effectiveDpr,captureMethod:'cdp-verified'};
 }
 
 function createName(page, tag, extension) {
@@ -780,6 +690,9 @@ async function capturePage(page,args,options={}) {
   return {filePath,actualWidth:shot.pixel.width,actualHeight:shot.pixel.height,effectiveDpr:shot.effectiveDpr};
 }
 
+// PDF 导出使用的临时标签页，不应被当作用户正在浏览的页面。
+const stagingContexts = new WeakSet();
+
 async function snapshotPdf(page,args,options={}) {
   fs.mkdirSync(args.outDir,{recursive:true});
   const shot=await hiddenToolbar(page,()=>captureBuffer(page,args,options));
@@ -787,7 +700,10 @@ async function snapshotPdf(page,args,options={}) {
   const base=path.join(args.outDir,createName(page,`snapshot-${mode}-${shot.pixel.width}x${shot.pixel.height}`,'pdf'));
   const companionPngPath=base.replace(/\.pdf$/i,'.png');
   fs.writeFileSync(companionPngPath,shot.buffer);
-  const temp=await page.context().newPage();
+  const context=page.context();
+  let temp;
+  stagingContexts.add(context);
+  try {temp=await context.newPage();} finally {stagingContexts.delete(context);}
   try {
     const {cssWidth:w,cssHeight:h}=shot;
     // Persistent browser contexts share their viewport; resizing this temporary page can shrink the source page after a regional PDF export.
@@ -802,7 +718,10 @@ async function snapshotPdf(page,args,options={}) {
     });
     if(!toolbarExcluded)throw new Error('PDF 临时页面未能隐藏截图工具栏');
     await temp.pdf({path:base,printBackground:true,preferCSSPageSize:true,margin:{top:0,bottom:0,left:0,right:0}});
-  } finally {await temp.close().catch(()=>{});}
+  } finally {
+    await temp.close().catch(()=>{});
+    await page.bringToFront().catch(()=>{}); // 关闭临时页后回到用户原来的标签页
+  }
   console.log(`\n[快照 PDF 已保存] ${base}\n[同内容 PNG] ${companionPngPath}`);
   return {filePath:base,companionPngPath,toolbarExcluded:true,effectiveDpr:shot.effectiveDpr};
 }
@@ -861,7 +780,14 @@ async function runCommand(page,args,mode) {
   return capturePage(page,args);
 }
 
+// Chrome / Edge 运行期间独占用户目录中的 lockfile。
+function profileInUse(profileDir) {
+  try {fs.closeSync(fs.openSync(path.join(profileDir,'lockfile'),'r+'));return false;}
+  catch(e){return e.code==='EBUSY'||e.code==='EPERM'||e.code==='EACCES';}
+}
+
 async function launchBrowser(args,profileDir) {
+  if(profileInUse(profileDir)) throw new Error('截图助手已经在运行（浏览器登录目录正被占用）。请使用已打开的窗口，或关闭它之后重新启动。');
   const fitScreen=!args.headless&&!args.fixedViewport;
   const base={headless:args.headless,locale:'zh-CN',
     viewport:fitScreen?null:{width:args.width,height:args.height},
@@ -886,6 +812,7 @@ async function launchBrowser(args,profileDir) {
 
 async function main() {
   const args=parseArgs(process.argv);
+  if(args.help){console.log(HELP_TEXT);return;}
   if(args.selfTest){
     const assert=require('assert');
     assert.strictEqual(normalizeUrl('www.example.com'),'https://www.example.com/');
@@ -901,6 +828,9 @@ async function main() {
     assert.strictEqual(chooseCaptureDpr(2560,1412,4),3);
     assert.strictEqual(chooseCaptureDpr(640,480,4),4);
     assert.strictEqual(chooseCaptureDpr(2560,30000,4),0);
+    assert.strictEqual(parseArgs(['','','--help']).help,true);
+    assert.throws(()=>parseArgs(['','','-x']));
+    assert.strictEqual(profileInUse(path.join(__dirname,'no-such-profile')),false);
     console.log('参数、网址处理与像素限额单元测试通过。');return;
   }
   args.url=await obtainUrl(args);
@@ -908,7 +838,13 @@ async function main() {
   const temporary=Boolean(args.once);
   const profileDir=temporary?path.join(args.profileDir,`once-${process.pid}`):args.profileDir;
   fs.mkdirSync(path.dirname(profileDir),{recursive:true});
-  const ctx=await launchBrowser(args,profileDir);
+  const removeTemporary=()=>{
+    if(!temporary)return;
+    try{fs.rmSync(profileDir,{recursive:true,force:true,maxRetries:5,retryDelay:200});}
+    catch(e){console.warn('临时浏览器目录未能清理：'+profileDir);}
+  };
+  let ctx;
+  try{ctx=await launchBrowser(args,profileDir);}catch(e){removeTemporary();throw e;}
   let closed=false;
   let active=null;
   let markClosed;
@@ -916,20 +852,25 @@ async function main() {
   ctx.once('close',()=>{closed=true;markClosed();process.stdin.pause();console.log('浏览器已关闭，截图助手结束。');});
   const token = crypto.randomBytes(24).toString('hex');
   const busyPages = new WeakSet();
-  const exclusive = async (page, options, fn) => {
-    if (options?.__hdToken !== token) throw new Error('禁止网页脚本直接请求截图，请使用截图工具栏');
+  const exclusive = async (page, fn) => {
     if (busyPages.has(page)) throw new Error('当前截图还在导出中，请稍后再试');
     busyPages.add(page);
     try {return await fn();} finally {busyPages.delete(page);}
   };
-  await ctx.exposeBinding('__hdCapture',(source,opts)=>exclusive(source.page,opts,()=>capturePage(source.page,args,opts||{})));
-  await ctx.exposeBinding('__hdSnapshot',(source,opts)=>exclusive(source.page,opts,()=>snapshotPdf(source.page,args,opts||{})));
-  await ctx.exposeBinding('__hdVector',(source,opts)=>exclusive(source.page,opts,()=>vectorPdf(source.page,args,opts||{})));
+  const fromToolbar = (source, options, fn) => {
+    if (options?.__hdToken !== token) throw new Error('禁止网页脚本直接请求截图，请使用截图工具栏');
+    active = source.page;
+    return exclusive(source.page, fn);
+  };
+  await ctx.exposeBinding('__hdActive',(source,opts)=>{if(opts?.__hdToken===token)active=source.page;});
+  await ctx.exposeBinding('__hdCapture',(source,opts)=>fromToolbar(source,opts,()=>capturePage(source.page,args,opts||{})));
+  await ctx.exposeBinding('__hdSnapshot',(source,opts)=>fromToolbar(source,opts,()=>snapshotPdf(source.page,args,opts||{})));
+  await ctx.exposeBinding('__hdVector',(source,opts)=>fromToolbar(source,opts,()=>vectorPdf(source.page,args,opts||{})));
   const barScript = overlayScript(args.dpr,token);
   await ctx.addInitScript({content:barScript});
   const attached = new WeakSet();
   const attach = (p) => {
-    if (attached.has(p)) return;
+    if (attached.has(p) || stagingContexts.has(ctx)) return;
     attached.add(p);
     active=p;
     p.on('domcontentloaded',()=>{active=p;p.evaluate(barScript).catch(()=>{});});
@@ -943,17 +884,17 @@ async function main() {
     await page.evaluate(barScript).catch(()=>{});
     console.log(`成功打开：${page.url()}`);
   }catch(e){
-    if(temporary){await ctx.close().catch(()=>{}); throw new Error('目标网页未能成功加载，已取消自动截图：'+e.message);}
+    if(temporary){await ctx.close().catch(()=>{});removeTemporary(); throw new Error('目标网页未能成功加载，已取消自动截图：'+e.message);}
     console.warn('网页加载遇到问题，浏览器仍可手动输入地址重试：'+e.message);
   }
   if(temporary){
-    try{await runCommand(page,args,args.once);}finally{await ctx.close().catch(()=>{});fs.rmSync(profileDir,{recursive:true,force:true});}
+    try{await runCommand(page,args,args.once);}finally{await ctx.close().catch(()=>{});removeTemporary();}
     return;
   }
   console.log(`\n截图保存位置：${args.outDir}`);
   console.log('推荐：页面右上角使用“当前屏PNG”或“框选PNG”，适合放入 Word/PPT。');
   console.log('快捷键：Alt+Shift+S 当前屏PNG，Alt+Shift+F 整页PNG，Alt+Shift+P 快照PDF。');
-  console.log('终端命令：回车 截当前屏；p 快照PDF；pv 打印PDF；f 整页；b PNG+PDF。');
+  console.log('终端命令：回车 截当前屏；p 快照PDF；pv 打印PDF；pf 整页打印PDF；f 整页；b PNG+PDF。');
   console.log('支持浏览器内导航到任何其他网址，关闭浏览器即可结束。\n');
   if(process.stdin.isTTY){
     const commandInput = readline.createInterface({input:process.stdin,terminal:false});
@@ -963,7 +904,7 @@ async function main() {
         if(closed)return;
         const target=(active&&!active.isClosed()?active:ctx.pages().find(p=>!p.isClosed()));
         if(!target){console.error('当前没有可截图的页面');return;}
-        try{await runCommand(target,args,input);}catch(e){console.error('导出失败：'+e.message);}
+        try{await exclusive(target,()=>runCommand(target,args,input));}catch(e){console.error('导出失败：'+e.message);}
       });
     });
   }
@@ -971,4 +912,4 @@ async function main() {
 }
 
 if(require.main===module){main().catch(e=>{console.error('\n错误：'+(e.stack||e.message));process.exitCode=1;});}
-module.exports={normalizeUrl,parseArgs,safeName,guardPixels,chooseCaptureDpr,overlayScript,captureBuffer,capturePage,snapshotPdf,vectorPdf};
+module.exports={normalizeUrl,parseArgs,safeName,guardPixels,chooseCaptureDpr,overlayScript,captureBuffer,capturePage,snapshotPdf,vectorPdf,profileInUse};

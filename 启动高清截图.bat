@@ -4,12 +4,12 @@ title 通用高清网页截图助手
 cd /d "%~dp0"
 echo.
 echo ======================================
-echo       通用高清网页截图助手 v2.1
+echo       通用高清网页截图助手 v2.2
 echo ======================================
 echo.
 where node >nul 2>nul
 if errorlevel 1 (
-  echo [错误] 未检测到 Node.js，请先安装 Node.js 20 或更高版本。
+  echo [错误] 未检测到 Node.js，请先安装 Node.js 18 或更高版本（建议 22 LTS）。
   echo 下载地址：https://nodejs.org/
   echo 安装后关闭此窗口，双击本文件即可。
   pause

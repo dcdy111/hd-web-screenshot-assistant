@@ -1,4 +1,4 @@
-# 通用高清网页截图助手 v2.1（Windows 双击版）
+# 通用高清网页截图助手 v2.2（Windows 双击版）
 
 基于你原来的 Playwright 高清截图工具改进：**每次运行自行输入网址**，不绑定任何网站；回车默认打开「瞳序」 `http://43.139.69.134:18080/`。支持在网页上操作和登录后再截图，不自动登录、不写入任何账号密码。
 
@@ -38,7 +38,7 @@
 
 **快捷键**：`Alt + Shift + S` 当前屏 PNG，`Alt + Shift + F` 整页 PNG，`Alt + Shift + P` 当前屏 PDF。点击工具条右侧「—」可折叠。导出时工具条自动隐藏。Esc 取消框选。
 
-**也支持控制台命令**：直接回车截当前屏；`f` 整页 PNG；`p` 当前屏快照 PDF；`pv` 打印 PDF；`b` 当前屏 PNG + PDF。推荐直接点网页工具条。
+**也支持控制台命令**：直接回车截当前屏；`f` 整页 PNG；`p` 当前屏快照 PDF；`pv` 打印 PDF；`pf` 整页打印 PDF；`b` 当前屏 PNG + PDF。推荐直接点网页工具条。
 
 ## 3. 高清的含义与建议
 
@@ -63,6 +63,8 @@
 
 **首次安装失败**：请确认有网络，或在本目录打开 PowerShell 执行 `npm ci --no-audit --no-fund` 后重试。
 
+**提示“截图助手已经在运行”**：同一登录目录只能由一个浏览器窗口使用，请回到已打开的窗口，或关闭它再启动。
+
 **浏览器找不到**：安装 Chrome 或 Edge；通常 Windows 自带 Edge。
 
 **工具条没出现**：稍等页面加载完成，刷新页面。仍失败时可回到黑色控制台直接按回车截当前屏，或输入 `p` 导出 PDF。
@@ -84,7 +86,7 @@ node .\hd-screenshot-assistant.js --url=https://example.com --headless --once=vi
 node .\hd-screenshot-assistant.js --url=https://example.com --headless --once=pdf
 ```
 
-可用参数：`--url=...`、`--dpr=1..5`、`--width=...`、`--height=...`、`--out=...`、`--browser=auto|chrome|msedge|chromium`、`--once=viewport|full|pdf|pdf-vector|both`。
+可用参数：`--url=...`、`--dpr=1..5`、`--width=...`、`--height=...`、`--out=...`、`--browser=auto|chrome|msedge|chromium`、`--profile=...`、`--headless`、`--once=viewport|full|pdf|pdf-vector|pdf-full|both`、`--help`。
 
 ## 7. 压缩包文件
 
@@ -97,6 +99,17 @@ crop-hd-screenshot.py       可选的已有图片离线裁剪工具
 README.md                   使用说明
 .gitignore                  避免误打包依赖和输出内容
 ```
+
+### v2.2 更新
+
+- 修复严格 CSP 网站上「框选 PNG / 框选 PDF」失败的问题。
+- 修复 Chrome 页面缩放不是 100% 时，「整页 PNG」只截到部分页面的问题。
+- 修复整页截图可能裁掉 Web Component 内容的问题。
+- 修复拖选超出窗口左侧或上侧时，截图范围比选区大的问题。
+- 修复多标签页时控制台命令可能截错页面、导出 PDF 后没有回到原标签页的问题。
+- 重复启动时给出明确提示，不再尝试用 Edge 打开 Chrome 正在使用的登录目录。
+- 截图接口在网页脚本运行前锁定，网页脚本无法窃取令牌或模拟点击工具条。
+- `--once` 打开网页失败时也会清理临时浏览器目录；快捷键截图会在工具条显示结果；新增 `--help`。
 
 ### 改进及检查
 
