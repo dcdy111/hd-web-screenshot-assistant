@@ -13,6 +13,7 @@ const MAX_PIXELS = 45_000_000; // 防止超长高倍率截图耗尽内存。
 function normalizeUrl(input, fallback = DEFAULT_URL) {
   let raw = String(input ?? '').trim();
   if (!raw) raw = fallback;
+  if (/[\u0000-\u001f\u007f]/.test(raw)) throw new Error('网址包含无效控制字符');
   if (!/^https?:\/\//i.test(raw)) {
     if (/^[a-z][\w+.-]*:\/\//i.test(raw) || /^(?:javascript|data|file):/i.test(raw)) {
       throw new Error('仅支持 http:// 或 https:// 网页地址');
@@ -45,8 +46,16 @@ function parseArgs(argv) {
     else if (item.startsWith('--width=')) { args.width = Number(item.slice(8)); args.fixedViewport = true; }
     else if (item.startsWith('--height=')) { args.height = Number(item.slice(9)); args.fixedViewport = true; }
     else if (item.startsWith('--dpr=')) args.dpr = Number(item.slice(6));
-    else if (item.startsWith('--out=')) args.outDir = path.resolve(item.slice(6));
-    else if (item.startsWith('--profile=')) args.profileDir = path.resolve(item.slice(10));
+    else if (item.startsWith('--out=')) {
+      const value = item.slice(6).trim();
+      if (!value) throw new Error('--out 目录不能为空');
+      args.outDir = path.resolve(value);
+    }
+    else if (item.startsWith('--profile=')) {
+      const value = item.slice(10).trim();
+      if (!value) throw new Error('--profile 目录不能为空');
+      args.profileDir = path.resolve(value);
+    }
     else if (item.startsWith('--once=')) args.once = item.slice(7).toLowerCase();
     else if (item.startsWith('--browser=')) args.browser = item.slice(10).toLowerCase();
     else if (item === '--headless') args.headless = true;
@@ -85,7 +94,7 @@ async function obtainUrl(args) {
   if (!process.stdin.isTTY) return normalizeUrl('');
   console.log('');
   console.log('╔════════════════════════════════════════════════╗');
-  console.log('║         通用高清网页截图助手 · v2.2          ║');
+  console.log('║         通用高清网页截图助手 · v2.3          ║');
   console.log('╚════════════════════════════════════════════════╝');
   console.log('每次启动都可以输入不同的网站；直接回车打开瞳序。');
   console.log(`默认网址：${DEFAULT_URL}`);
@@ -105,8 +114,10 @@ function timestamp() {
 function safeName(url) {
   try {
     const u = new URL(url);
+    let pathname = u.pathname;
+    try { pathname = decodeURIComponent(pathname); } catch {}
     // 不把 query、fragment、URL 凭据写入截图文件名。
-    return (u.hostname + (u.pathname === '/' ? '' : '-' + u.pathname))
+    return (u.hostname + (pathname === '/' ? '' : '-' + pathname))
       .replace(/[^a-zA-Z0-9\u4e00-\u9fa5_-]+/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '').slice(0, 66) || 'page';
   } catch { return 'page'; }
 }
@@ -131,10 +142,10 @@ async function frameContentBounds(frame) {
       }
       return false;
     };
-    const add = (rect, surface = false) => {
+    const add = (rect, surface = false, keepFullViewport = false) => {
       if (!rect || rect.width <= 0 || rect.height <= 0) return;
-      const extendsRight = rect.left <= width * 0.15 && rect.right >= width - 2 && rect.right <= width + 2;
-      const extendsBottom = rect.top <= height * 0.15 && rect.bottom >= height - 2 && rect.bottom <= height + 2;
+      const extendsRight = !keepFullViewport && rect.left <= width * 0.15 && rect.right >= width - 2 && rect.right <= width + 2;
+      const extendsBottom = !keepFullViewport && rect.top <= height * 0.15 && rect.bottom >= height - 2 && rect.bottom <= height + 2;
       if (!extendsRight) right = Math.max(right, Math.min(width, rect.right));
       if (!extendsBottom) bottom = Math.max(bottom, Math.min(height, rect.bottom));
       if (surface && (!extendsRight || !extendsBottom)) hasSurface = true;
@@ -161,9 +172,11 @@ async function frameContentBounds(frame) {
           && style[`border${side}Color`] !== 'rgba(0, 0, 0, 0)');
         const painted = (style.backgroundColor !== 'rgba(0, 0, 0, 0)' && style.backgroundColor !== 'transparent')
           || style.backgroundImage !== 'none' || border || style.boxShadow !== 'none';
-        const media = /^(IMG|VIDEO|CANVAS|SVG|IFRAME|INPUT|BUTTON|SELECT|TEXTAREA)$/.test(element.tagName.toUpperCase());
+        const tag = element.tagName.toUpperCase();
+        const visualMedia = /^(IMG|VIDEO|CANVAS|SVG)$/.test(tag);
+        const media = visualMedia || /^(IFRAME|INPUT|BUTTON|SELECT|TEXTAREA)$/.test(tag);
         const component = Boolean(element.shadowRoot) || element.tagName.includes('-');
-        if (painted || media || component) add(rect, true);
+        if (painted || media || component) add(rect, true, visualMedia);
       }
     }
     return {
@@ -240,14 +253,14 @@ async function metrics(page, args) {
       for (const item of chain) pinnedLayout.set(item, false);
       return false;
     };
-    const addBox = (rect, surface = false, viewportPinned = false) => {
+    const addBox = (rect, surface = false, viewportPinned = false, keepFullViewport = false) => {
       if (!rect || rect.width <= 0 || rect.height <= 0) return;
       const right = rect.right + (viewportPinned ? 0 : scrollX);
       const bottom = rect.bottom + (viewportPinned ? 0 : scrollY);
-      // 页面背景、铺满视口的根容器并不代表内容的实际边界；文本、图片和子卡片仍会提供边界。
-      const spansViewportRight = rect.left <= viewportWidth * 0.15
+      // 页面背景、铺满视口的根容器并不代表内容的实际边界；文本、图片、画布和子卡片仍会提供边界。
+      const spansViewportRight = !keepFullViewport && rect.left <= viewportWidth * 0.15
         && rect.right >= viewportWidth - 2 && rect.right <= viewportWidth + 2;
-      const spansViewportBottom = rect.top <= viewportHeight * 0.15
+      const spansViewportBottom = !keepFullViewport && rect.top <= viewportHeight * 0.15
         && rect.bottom >= viewportHeight - 2 && rect.bottom <= viewportHeight + 2;
       if (!spansViewportRight) contentRight = Math.max(contentRight, right);
       if (!spansViewportBottom) contentBottom = Math.max(contentBottom, bottom);
@@ -279,10 +292,12 @@ async function metrics(page, args) {
           && style[`border${side}Color`] !== 'rgba(0, 0, 0, 0)');
         const painted = (style.backgroundColor !== 'rgba(0, 0, 0, 0)' && style.backgroundColor !== 'transparent')
           || style.backgroundImage !== 'none' || border || style.boxShadow !== 'none';
-        const media = /^(IMG|VIDEO|CANVAS|SVG|IFRAME|INPUT|BUTTON|SELECT|TEXTAREA)$/.test(element.tagName.toUpperCase());
+        const tag = element.tagName.toUpperCase();
+        const visualMedia = /^(IMG|VIDEO|CANVAS|SVG)$/.test(tag);
+        const media = visualMedia || /^(IFRAME|INPUT|BUTTON|SELECT|TEXTAREA)$/.test(tag);
         // 影子 DOM（Web Component）内部无法遍历，用宿主元素外框防止整页截图裁掉组件内容。
         const component = Boolean(element.shadowRoot) || element.tagName.includes('-');
-        if (painted || media || component) addBox(rect, true, isViewportPinned(element));
+        if (painted || media || component) addBox(rect, true, isViewportPinned(element), visualMedia);
       }
     }
 
@@ -356,40 +371,45 @@ function overlayScript(dpr, secret = '') {
       try { Object.defineProperty(window, name, {value: window[name], writable: false, configurable: false}); } catch {}
     }
     const mount = () => {
-    if (window.__HD_DISABLE_OVERLAY__ === true) return;
+    // 仅允许 PDF 临时空白页禁用工具条，防止普通网页设置全局变量隐藏截图助手。
+    if (location.href === 'about:blank' && window.__HD_DISABLE_OVERLAY__ === true) return;
     if (window.top !== window || !document.documentElement || document.getElementById('hd-assistant-root')) return;
     const trustedToken = ${JSON.stringify(secret)};
     const invoke = (which, opts = {}) => handlers[which]({...opts, __hdToken: trustedToken});
     const root = document.createElement('div'); root.id='hd-assistant-root';
     root.style.cssText='position:fixed;top:66px;right:16px;z-index:2147483647;max-width:370px;background:rgba(255,255,255,.97);padding:8px;border:1px solid #94a3b8;border-radius:12px;box-shadow:0 10px 28px #0003;display:flex;gap:5px;flex-wrap:wrap;align-items:center;font:13px system-ui,sans-serif;color:#0f172a';
     const label=document.createElement('span');label.textContent='截图 · 自适应';label.style.cssText='font-weight:700;padding:5px';root.append(label);
-    const status=document.createElement('span');status.style.cssText='width:100%;font:11px system-ui;color:#64748b';status.textContent='截图自动隐藏工具条 · 文件保存到 output 目录';
+    const status=document.createElement('span');status.style.cssText='width:100%;font:11px system-ui;color:#64748b;overflow-wrap:anywhere;word-break:break-word';status.textContent='截图自动隐藏工具条 · 文件保存到 output 目录';
     const showSaved=r=>{status.textContent=(r.filePaths?.length>1?'已保存 '+r.filePaths.length+' 张：':'已保存：')+
       (r.filePath||r.companionPngPath||'完成')+(r.effectiveDpr?' · 实际输出倍率 ×'+r.effectiveDpr:'');};
+    const actionBtns=[];
+    const setBusy=busy=>{for(const btn of actionBtns)btn.disabled=busy;};
     const makeBtn=(name, act, title)=>{
       const b=document.createElement('button');b.type='button';b.textContent=name;b.title=title||name;
       b.style.cssText='background:#1659c5;border:0;color:white;border-radius:7px;padding:7px 9px;font:12px system-ui;cursor:pointer';
-      b.addEventListener('click',async(e)=>{e.preventDefault();e.stopPropagation();if(!e.isTrusted)return;b.disabled=true;const old=b.textContent;b.textContent='保存中';
+      b.addEventListener('click',async(e)=>{e.preventDefault();e.stopPropagation();if(!e.isTrusted||b.disabled)return;setBusy(true);const old=b.textContent;b.textContent='保存中';
         try {showSaved(await act());b.textContent='完成';}
         catch(err){status.textContent='失败：'+err.message;b.textContent='失败';console.error(err);}
-        setTimeout(()=>{b.textContent=old;b.disabled=false},1400);
-      });root.append(b);return b;
+        setTimeout(()=>{b.textContent=old;setBusy(false)},1400);
+      });actionBtns.push(b);root.append(b);return b;
     };
     const selectRect=()=>new Promise((resolve,reject)=>{
       const mask=document.createElement('div');mask.id='hd-select-mask';mask.style.cssText='position:fixed;inset:0;z-index:2147483646;cursor:crosshair;background:#0f172a18';
       const tip=document.createElement('span');tip.textContent='拖拽框选需要的区域 · Esc 取消';tip.style.cssText='position:absolute;top:20px;left:50%;transform:translateX(-50%);background:#111827;color:white;padding:9px;border-radius:8px;font:14px system-ui';mask.append(tip);
       const box=document.createElement('div');box.style.cssText='position:absolute;border:2px solid #2563eb;background:#2563eb23;pointer-events:none;display:none';mask.append(box);
       const prev=root.style.visibility;root.style.visibility='hidden';document.documentElement.append(mask);
+      const clampX=v=>Math.max(0,Math.min(window.innerWidth,v));
+      const clampY=v=>Math.max(0,Math.min(window.innerHeight,v));
       let sx=0,sy=0,pressed=false;
       const cleanup=()=>{window.removeEventListener('keydown',onKey,true);mask.remove();root.style.visibility=prev};
-      const onKey=(e)=>{if(e.key==='Escape'){e.preventDefault();cleanup();reject(new Error('框选取消'))}};
+      const onKey=(e)=>{if(e.isTrusted&&e.key==='Escape'){e.preventDefault();cleanup();reject(new Error('框选取消'))}};
       window.addEventListener('keydown',onKey,true);
-      mask.addEventListener('pointerdown',e=>{e.preventDefault();sx=e.clientX;sy=e.clientY;pressed=true;try{mask.setPointerCapture(e.pointerId)}catch{}});
-      mask.addEventListener('pointermove',e=>{if(!pressed)return; const x=Math.min(sx,e.clientX),y=Math.min(sy,e.clientY),w=Math.abs(sx-e.clientX),h=Math.abs(sy-e.clientY);
+      mask.addEventListener('pointerdown',e=>{if(!e.isTrusted||e.button!==0)return;e.preventDefault();sx=clampX(e.clientX);sy=clampY(e.clientY);pressed=true;try{mask.setPointerCapture(e.pointerId)}catch{}});
+      mask.addEventListener('pointermove',e=>{if(!pressed)return;const cx=clampX(e.clientX),cy=clampY(e.clientY),x=Math.min(sx,cx),y=Math.min(sy,cy),w=Math.abs(sx-cx),h=Math.abs(sy-cy);
         Object.assign(box.style,{display:'block',left:x+'px',top:y+'px',width:w+'px',height:h+'px'});
       });
       mask.addEventListener('pointercancel',()=>{cleanup();reject(new Error('框选取消'))});
-      mask.addEventListener('pointerup',e=>{if(!pressed)return;pressed=false;const ex=Math.max(0,Math.min(window.innerWidth,e.clientX)),ey=Math.max(0,Math.min(window.innerHeight,e.clientY));const rect={x:Math.round(Math.min(sx,ex)),y:Math.round(Math.min(sy,ey)),width:Math.round(Math.abs(sx-ex)),height:Math.round(Math.abs(sy-ey))};cleanup();
+      mask.addEventListener('pointerup',e=>{if(!pressed||!e.isTrusted)return;pressed=false;const ex=clampX(e.clientX),ey=clampY(e.clientY);const rect={x:Math.round(Math.min(sx,ex)),y:Math.round(Math.min(sy,ey)),width:Math.round(Math.abs(sx-ex)),height:Math.round(Math.abs(sy-ey))};cleanup();
         if(rect.width<20||rect.height<20)reject(new Error('选区太小'));else resolve(rect);
       });
     });
@@ -399,13 +419,13 @@ function overlayScript(dpr, secret = '') {
     makeBtn('当前屏PDF',()=>invoke('snapshot', {}),'嵌入PNG的视觉快照PDF');
     makeBtn('框选PDF',async()=>invoke('snapshot', {rect:await selectRect()}),'嵌入高清截图的局部PDF');
     makeBtn('打印PDF',()=>invoke('vector', {fullPage:true}),'尽量保留网页文字矢量属性；排版可能变化');
-    const hide=document.createElement('button');hide.textContent='—';hide.title='隐藏/展开工具栏';hide.style.cssText='border:1px solid #94a3b8;border-radius:5px;background:#f1f5f9;padding:5px;cursor:pointer';
+    const hide=document.createElement('button');hide.type='button';hide.textContent='—';hide.title='隐藏/展开工具栏';hide.style.cssText='border:1px solid #94a3b8;border-radius:5px;background:#f1f5f9;padding:5px;cursor:pointer';
     let collapsed=false;
-    hide.onclick=()=>{collapsed=!collapsed;[...root.children].forEach(c=>{if(c!==label&&c!==hide)c.style.display=collapsed?'none':''});hide.textContent=collapsed?'+':'—'};
+    hide.addEventListener('click',e=>{if(!e.isTrusted)return;e.preventDefault();e.stopPropagation();collapsed=!collapsed;[...root.children].forEach(c=>{if(c!==label&&c!==hide)c.style.display=collapsed?'none':''});hide.textContent=collapsed?'+':'—'});
     root.append(hide);root.append(status);document.documentElement.append(root);
     if(!window.__HD_SHOT_HOTKEY_SET__){window.__HD_SHOT_HOTKEY_SET__=true;
       window.addEventListener('keydown',async(e)=>{
-        if(!e.isTrusted||e.repeat)return;
+        if(!e.isTrusted||e.repeat||e.metaKey||document.getElementById('hd-select-mask'))return;
         const hot=(e.altKey&&e.shiftKey)||(e.ctrlKey&&e.altKey);if(!hot)return;
         let work=null;
         if(e.code==='KeyS')work=()=>invoke('capture', {});
@@ -426,26 +446,35 @@ function overlayScript(dpr, secret = '') {
 }
 
 async function hiddenToolbar(page, action) {
-  // 元素使用明确的 ID，截图时隐藏工具条，保证图片不是“软件里带了截图按钮”。
-  const mark = await page.evaluate(() => {
-    const el = document.getElementById('hd-assistant-root');
-    if (!el) return null;
-    const previous = el.style.visibility;
-    el.style.visibility = 'hidden';
-    return previous;
+  // 元素使用明确的 ID，截图时隐藏工具条和框选遮罩，保证图片不是“软件里带了截图按钮”。
+  const marks = await page.evaluate(() => {
+    const saved = {};
+    let found = false;
+    for (const id of ['hd-assistant-root', 'hd-select-mask']) {
+      const el = document.getElementById(id);
+      if (!el) continue;
+      saved[id] = el.style.visibility;
+      el.style.visibility = 'hidden';
+      found = true;
+    }
+    return found ? saved : null;
   }).catch(() => null);
-  const hasToolbar = mark !== null;
+  const hasOverlay = marks !== null;
   const waitForPaint = () => page.evaluate(() => new Promise(resolve => {
     requestAnimationFrame(() => requestAnimationFrame(resolve));
   })).catch(() => {});
-  if (hasToolbar) await waitForPaint();
+  if (hasOverlay) await waitForPaint();
   try { return await action(); }
   finally {
-    await page.evaluate((previous) => {
-      const el = document.getElementById('hd-assistant-root');
-      if (el) el.style.visibility = previous == null ? '' : previous;
-    }, mark).catch(() => {});
-    if (hasToolbar) await waitForPaint();
+    if (hasOverlay) {
+      await page.evaluate((saved) => {
+        for (const [id, previous] of Object.entries(saved)) {
+          const el = document.getElementById(id);
+          if (el) el.style.visibility = previous == null ? '' : previous;
+        }
+      }, marks).catch(() => {});
+      await waitForPaint();
+    }
   }
 }
 
@@ -458,26 +487,32 @@ async function compareRenderedImages(page, baseline, candidate) {
     const decode = data => createImageBitmap(new Blob([Uint8Array.from(atob(data), c => c.charCodeAt(0))], {type:'image/png'}));
     const a = await decode(baseline);
     const b = await decode(candidate);
-    const sw=48,sh=32;
     const canvas=document.createElement('canvas');
-    canvas.width=sw;canvas.height=sh;
-    const g=canvas.getContext('2d',{willReadFrequently:true});
-    if (!g) return false;
-    const pixels=img=>{
-      g.clearRect(0,0,sw,sh);
-      g.drawImage(img,0,0,sw,sh);
-      return g.getImageData(0,0,sw,sh).data;
-    };
-    const pa=pixels(a),pb=pixels(b);
-    canvas.width=0;canvas.height=0;
-    let total=0,large=0,count=0;
-    // 忽略缩放时滚动条位置变化及边缘抗锯齿。
-    for(let y=2;y<sh-2;y++)for(let x=2;x<sw-2;x++){
-      const k=(y*sw+x)*4;
-      const v=(Math.abs(pa[k]-pb[k])+Math.abs(pa[k+1]-pb[k+1])+Math.abs(pa[k+2]-pb[k+2]))/3;
-      total+=v;if(v>44)large++;count++;
+    try {
+      const sw=48,sh=32;
+      canvas.width=sw;canvas.height=sh;
+      const g=canvas.getContext('2d',{willReadFrequently:true});
+      if (!g) return false;
+      const pixels=img=>{
+        g.clearRect(0,0,sw,sh);
+        g.drawImage(img,0,0,sw,sh);
+        return g.getImageData(0,0,sw,sh).data;
+      };
+      const pa=pixels(a),pb=pixels(b);
+      let total=0,large=0,count=0;
+      // 忽略缩放时滚动条位置变化及边缘抗锯齿。
+      for(let y=2;y<sh-2;y++)for(let x=2;x<sw-2;x++){
+        const k=(y*sw+x)*4;
+        const v=(Math.abs(pa[k]-pb[k])+Math.abs(pa[k+1]-pb[k+1])+Math.abs(pa[k+2]-pb[k+2]))/3;
+        total+=v;if(v>44)large++;count++;
+      }
+      return total/count <= 20 && large/count <= 0.18;
+    } finally {
+      a.close();
+      b.close();
+      canvas.width=0;
+      canvas.height=0;
     }
-    return total/count <= 20 && large/count <= 0.18;
   },{baseline:baseline.toString('base64'),candidate:candidate.toString('base64')});
 }
 
@@ -510,7 +545,11 @@ async function playwrightReference(page, {x=0,y=0,width,height,full=false,viewpo
     const realDpr=await page.evaluate(()=>window.devicePixelRatio).catch(()=>1);
     const expectedW=Math.round(viewW*realDpr);
     const expectedH=Math.round(viewH*realDpr);
-    if(expectedW*expectedH<=MAX_PIXELS&&expectedW<=32000&&expectedH<=32000) {
+    // Chrome 页面缩放时，CDP 原生表面本身已经是实时设备像素（例如 150% 缩放）；
+    // 若已达到期望设备分辨率，无需再拍第二张，也不触发误报的降级告警。
+    const alreadyDeviceRes=imageSize.width>=expectedW-Math.max(3,expectedW*.025)
+      &&imageSize.height>=expectedH-Math.max(3,expectedH*.025);
+    if(!alreadyDeviceRes&&expectedW*expectedH<=MAX_PIXELS&&expectedW<=32000&&expectedH<=32000) {
       try {
         const candidate=await page.screenshot({
           type:'png',fullPage:false,scale:'device',
@@ -533,14 +572,20 @@ async function playwrightReference(page, {x=0,y=0,width,height,full=false,viewpo
   const result=await page.evaluate(async ({data,x,y,width,height,viewW,viewH})=>{
     // 同上：避免 data: 图片被网页 CSP 拦截导致框选失败。
     const img=await createImageBitmap(new Blob([Uint8Array.from(atob(data),c=>c.charCodeAt(0))],{type:'image/png'}));
-    const sx=img.width/viewW,sy=img.height/viewH;
     const canvas=document.createElement('canvas');
-    canvas.width=Math.max(1,Math.round(width*sx));
-    canvas.height=Math.max(1,Math.round(height*sy));
-    const ctx=canvas.getContext('2d');
-    if(!ctx)throw new Error('截图回退裁剪画布不可用');
-    ctx.drawImage(img,x*sx,y*sy,width*sx,height*sy,0,0,canvas.width,canvas.height);
-    return canvas.toDataURL('image/png').split(',')[1];
+    try {
+      const sx=img.width/viewW,sy=img.height/viewH;
+      canvas.width=Math.max(1,Math.round(width*sx));
+      canvas.height=Math.max(1,Math.round(height*sy));
+      const ctx=canvas.getContext('2d');
+      if(!ctx)throw new Error('截图回退裁剪画布不可用');
+      ctx.drawImage(img,x*sx,y*sy,width*sx,height*sy,0,0,canvas.width,canvas.height);
+      return canvas.toDataURL('image/png').split(',')[1];
+    } finally {
+      img.close();
+      canvas.width=0;
+      canvas.height=0;
+    }
   },{data:viewportPng.toString('base64'),x,y,width,height,viewW,viewH});
   return Buffer.from(result,'base64');
 }
@@ -613,6 +658,7 @@ async function captureBuffer(page, args, options={}) {
     y: startY,
     width: cssWidth, height: cssHeight
   };
+  const dprBefore = page.viewportSize() ? await page.evaluate(() => window.devicePixelRatio).catch(() => 1) : null;
   const client = await page.context().newCDPSession(page);
   let buffer;
   try {
@@ -637,7 +683,16 @@ async function captureBuffer(page, args, options={}) {
       clip:{x:clip.x*pageZoom,y:clip.y*pageZoom,width:clip.width*pageZoom,height:clip.height*pageZoom,scale:captureScale}
     });
     buffer = Buffer.from(shot.data, 'base64');
-  } finally { await client.detach().catch(()=>{}); }
+  } finally {
+    await client.detach().catch(()=>{});
+    if (dprBefore !== null) {
+      const dprAfter = await page.evaluate(() => window.devicePixelRatio).catch(() => dprBefore);
+      if (Math.abs(dprAfter - dprBefore) > 0.01) {
+        // Chromium 在固定视口模式下执行 captureBeyondViewport 后可能重置模拟 DPR，触发一次轻量重同步。
+        await page.screenshot({ type: 'png', clip: { x: 0, y: 0, width: 1, height: 1 }, animations: 'disabled', timeout: 5000 }).catch(() => {});
+      }
+    }
+  }
   const pixel=pngSize(buffer);
   const expectedW=Math.round(cssWidth*effectiveDpr),expectedH=Math.round(cssHeight*effectiveDpr);
   if(Math.abs(pixel.width-expectedW)>Math.max(4,expectedW*.025)
@@ -646,8 +701,8 @@ async function captureBuffer(page, args, options={}) {
   return {buffer,cssWidth,cssHeight,pixel,full,region,zoom:sizes.zoom,effectiveDpr,captureMethod:'cdp-verified'};
 }
 
-function createName(page, tag, extension) {
-  return `${timestamp()}-${safeName(page.url())}-${tag}.${extension}`;
+function createName(page, tag, extension, stamp = timestamp()) {
+  return `${stamp}-${safeName(page.url())}-${tag}.${extension}`;
 }
 
 async function capturePage(page,args,options={}) {
@@ -667,18 +722,21 @@ async function capturePage(page,args,options={}) {
       const parts=Math.ceil(pageHeight/partHeight);
       if(parts>100) throw new Error('网页过长，需要超过100个分段，请分批截图');
       const filePaths=[];
-      for(let i=0;i<parts;i++){
-        const y=i*partHeight;
-        const partArgs={...args,dpr:partScale};
-        const shot=await hiddenToolbar(page,()=>captureBuffer(page,partArgs,{
-          documentRect:{x:0,y,width:pageWidth,height:Math.min(partHeight,pageHeight-y)}
-        }));
-        const filePath=path.join(args.outDir,createName(page,
-          `full-part-${String(i+1).padStart(3,'0')}-of-${String(parts).padStart(3,'0')}-${shot.pixel.width}x${shot.pixel.height}`,'png'));
-        fs.writeFileSync(filePath,shot.buffer);
-        filePaths.push(filePath);
-        console.log(`[整页PNG ${i+1}/${parts}] ${filePath}`);
-      }
+      const batchStamp=timestamp();
+      await hiddenToolbar(page, async () => {
+        for(let i=0;i<parts;i++){
+          const y=i*partHeight;
+          const partArgs={...args,dpr:partScale};
+          const shot=await captureBuffer(page,partArgs,{
+            documentRect:{x:0,y,width:pageWidth,height:Math.min(partHeight,pageHeight-y)}
+          });
+          const filePath=path.join(args.outDir,createName(page,
+            `full-part-${String(i+1).padStart(3,'0')}-of-${String(parts).padStart(3,'0')}-${shot.pixel.width}x${shot.pixel.height}`,'png',batchStamp));
+          fs.writeFileSync(filePath,shot.buffer);
+          filePaths.push(filePath);
+          console.log(`[整页PNG ${i+1}/${parts}] ${filePath}`);
+        }
+      });
       return {filePath:filePaths[0],filePaths,effectiveDpr:partScale,segments:parts};
     }
   }
@@ -690,8 +748,9 @@ async function capturePage(page,args,options={}) {
   return {filePath,actualWidth:shot.pixel.width,actualHeight:shot.pixel.height,effectiveDpr:shot.effectiveDpr};
 }
 
-// PDF 导出使用的临时标签页，不应被当作用户正在浏览的页面。
-const stagingContexts = new WeakSet();
+// PDF 导出使用的临时标签页，不应被当作用户正在浏览的页面。使用引用计数避免多标签并发导出时提前清除。
+const stagingCounts = new WeakMap();
+const isStagingContext = ctx => (stagingCounts.get(ctx) || 0) > 0;
 
 async function snapshotPdf(page,args,options={}) {
   fs.mkdirSync(args.outDir,{recursive:true});
@@ -702,8 +761,11 @@ async function snapshotPdf(page,args,options={}) {
   fs.writeFileSync(companionPngPath,shot.buffer);
   const context=page.context();
   let temp;
-  stagingContexts.add(context);
-  try {temp=await context.newPage();} finally {stagingContexts.delete(context);}
+  stagingCounts.set(context,(stagingCounts.get(context)||0)+1);
+  try {temp=await context.newPage();} finally {
+    const left=(stagingCounts.get(context)||1)-1;
+    if(left>0)stagingCounts.set(context,left); else stagingCounts.delete(context);
+  }
   try {
     const {cssWidth:w,cssHeight:h}=shot;
     // Persistent browser contexts share their viewport; resizing this temporary page can shrink the source page after a regional PDF export.
@@ -740,7 +802,7 @@ async function vectorPdf(page,args,options={}) {
       const style=document.createElement('style');
       style.id=id;
       style.textContent='@page { size: '+width+'px '+height+'px; margin: 0; }';
-      document.head.appendChild(style);
+      (document.head||document.documentElement)?.appendChild(style);
     },{width:cssWidth,height:cssHeight}).catch(()=>{});
     const client=await page.context().newCDPSession(page);
     try {
@@ -776,7 +838,10 @@ async function runCommand(page,args,mode) {
   if(['pv','pdf-vector'].includes(command))return vectorPdf(page,args,{fullPage:false});
   if(['pf','pdf-full'].includes(command))return vectorPdf(page,args,{fullPage:true});
   if(['f','full'].includes(command))return capturePage(page,args,{fullPage:true});
-  if(['b','both'].includes(command))return {pdf:await snapshotPdf(page,args),png:await capturePage(page,args)};
+  if(['b','both'].includes(command)){
+    const pdf=await snapshotPdf(page,args);
+    return {pdf,png:{filePath:pdf.companionPngPath,effectiveDpr:pdf.effectiveDpr}};
+  }
   return capturePage(page,args);
 }
 
@@ -821,7 +886,9 @@ async function main() {
     assert.strictEqual(normalizeUrl('192.168.1.20:8080'),'http://192.168.1.20:8080/');
     assert.strictEqual(normalizeUrl(''),DEFAULT_URL);
     assert(!safeName('https://example.org/path?token=abc#hash').includes('token'));
+    assert(safeName('https://example.org/%E4%B8%AD%E6%96%87').includes('中文'));
     assert.throws(()=>normalizeUrl('file:///C:/passwords.txt'));
+    assert.throws(()=>normalizeUrl('http://example.com/\r\ninject'));
     guardPixels(800,600,4);
     assert.throws(()=>guardPixels(10000,10000,4));
     assert.strictEqual(chooseCaptureDpr(2560,1305,4),3);
@@ -830,6 +897,8 @@ async function main() {
     assert.strictEqual(chooseCaptureDpr(2560,30000,4),0);
     assert.strictEqual(parseArgs(['','','--help']).help,true);
     assert.throws(()=>parseArgs(['','','-x']));
+    assert.throws(()=>parseArgs(['','','--out=']));
+    assert.throws(()=>parseArgs(['','','--profile=']));
     assert.strictEqual(profileInUse(path.join(__dirname,'no-such-profile')),false);
     console.log('参数、网址处理与像素限额单元测试通过。');return;
   }
@@ -847,33 +916,58 @@ async function main() {
   try{ctx=await launchBrowser(args,profileDir);}catch(e){removeTemporary();throw e;}
   let closed=false;
   let active=null;
+  let commandInput=null;
   let markClosed;
   const closedPromise = new Promise(resolve => {markClosed=resolve;});
-  ctx.once('close',()=>{closed=true;markClosed();process.stdin.pause();console.log('浏览器已关闭，截图助手结束。');});
+  const onSignal=()=>{
+    if(closed)return;
+    closed=true;
+    commandInput?.close();
+    ctx.close().catch(()=>{}).finally(()=>{removeTemporary();markClosed();});
+  };
+  process.once('SIGINT',onSignal);
+  process.once('SIGTERM',onSignal);
+  ctx.once('close',()=>{
+    closed=true;
+    process.off('SIGINT',onSignal);
+    process.off('SIGTERM',onSignal);
+    commandInput?.close();
+    markClosed();
+    process.stdin.pause();
+    console.log('浏览器已关闭，截图助手结束。');
+  });
   const token = crypto.randomBytes(24).toString('hex');
   const busyPages = new WeakSet();
   const exclusive = async (page, fn) => {
+    if (page.isClosed()) throw new Error('目标标签页已关闭');
     if (busyPages.has(page)) throw new Error('当前截图还在导出中，请稍后再试');
     busyPages.add(page);
     try {return await fn();} finally {busyPages.delete(page);}
   };
   const fromToolbar = (source, options, fn) => {
+    if (source.frame !== source.page.mainFrame()) throw new Error('禁止子框架请求截图');
     if (options?.__hdToken !== token) throw new Error('禁止网页脚本直接请求截图，请使用截图工具栏');
     active = source.page;
     return exclusive(source.page, fn);
   };
-  await ctx.exposeBinding('__hdActive',(source,opts)=>{if(opts?.__hdToken===token)active=source.page;});
+  await ctx.exposeBinding('__hdActive',(source,opts)=>{
+    if(source.frame===source.page.mainFrame()&&opts?.__hdToken===token)active=source.page;
+  });
   await ctx.exposeBinding('__hdCapture',(source,opts)=>fromToolbar(source,opts,()=>capturePage(source.page,args,opts||{})));
   await ctx.exposeBinding('__hdSnapshot',(source,opts)=>fromToolbar(source,opts,()=>snapshotPdf(source.page,args,opts||{})));
   await ctx.exposeBinding('__hdVector',(source,opts)=>fromToolbar(source,opts,()=>vectorPdf(source.page,args,opts||{})));
   const barScript = overlayScript(args.dpr,token);
   await ctx.addInitScript({content:barScript});
   const attached = new WeakSet();
+  const ensureOverlay = async (p) => {
+    const mounted = await p.evaluate(() => Boolean(document.getElementById('hd-assistant-root'))).catch(() => true);
+    if (!mounted) await p.evaluate(barScript).catch(() => {});
+  };
   const attach = (p) => {
-    if (attached.has(p) || stagingContexts.has(ctx)) return;
+    if (attached.has(p) || isStagingContext(ctx)) return;
     attached.add(p);
     active=p;
-    p.on('domcontentloaded',()=>{active=p;p.evaluate(barScript).catch(()=>{});});
+    p.on('domcontentloaded',()=>{active=p;ensureOverlay(p);});
   };
   ctx.on('page',attach);
   for (const p of ctx.pages()) attach(p);
@@ -881,7 +975,7 @@ async function main() {
   try{
     await page.goto(args.url,{waitUntil:'domcontentloaded',timeout:45000});
     await page.waitForTimeout(500);
-    await page.evaluate(barScript).catch(()=>{});
+    await ensureOverlay(page);
     console.log(`成功打开：${page.url()}`);
   }catch(e){
     if(temporary){await ctx.close().catch(()=>{});removeTemporary(); throw new Error('目标网页未能成功加载，已取消自动截图：'+e.message);}
@@ -897,7 +991,7 @@ async function main() {
   console.log('终端命令：回车 截当前屏；p 快照PDF；pv 打印PDF；pf 整页打印PDF；f 整页；b PNG+PDF。');
   console.log('支持浏览器内导航到任何其他网址，关闭浏览器即可结束。\n');
   if(process.stdin.isTTY){
-    const commandInput = readline.createInterface({input:process.stdin,terminal:false});
+    commandInput = readline.createInterface({input:process.stdin,terminal:false});
     let queue=Promise.resolve();
     commandInput.on('line',input=>{
       queue=queue.then(async()=>{

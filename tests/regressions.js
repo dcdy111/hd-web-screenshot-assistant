@@ -1,5 +1,5 @@
 'use strict';
-// v2.2 回归：严格 CSP、Chrome 页面缩放、Web Component、越界框选、令牌保护、标签页还原。
+// v2.3 回归：严格 CSP、Chrome 页面缩放、Web Component、全屏画布、越界框选、令牌与遮罩保护、标签页还原。
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const http=require('node:http');
@@ -32,8 +32,12 @@ async function main() {
       div{position:absolute;left:1000px;top:1800px;width:200px;height:200px;background:#f00}</style><div></div>`,
     '/component':`<style>body{margin:0}</style><p>short light text</p><x-card style="display:block;width:300px"></x-card>
       <script>document.querySelector('x-card').attachShadow({mode:'closed'}).innerHTML='<div style="height:1500px;background:#0f0"></div>'</script>`,
-    '/evil':`<script>window.stolen=[];for(const n of ['__hdCapture','__hdSnapshot','__hdVector'])
+    '/evil':`<script>window.stolen=[];window.__HD_DISABLE_OVERLAY__=true;for(const n of ['__hdCapture','__hdSnapshot','__hdVector'])
       {try{window[n]=o=>{stolen.push(o);return {}}}catch{}}</script><p>evil</p>`,
+    '/canvas-full':`<style>html,body{margin:0;overflow:hidden;background:#fff}
+      canvas{display:block;width:100vw;height:100vh;background:#10b981}
+      .badge{position:fixed;left:8px;top:8px;width:100px;height:24px;background:#111;color:#fff}</style>
+      <canvas width="640" height="480"></canvas><div class="badge">title</div>`,
   };
   const server=http.createServer((req,res)=>{
     res.setHeader('content-type','text/html; charset=utf-8');
@@ -59,9 +63,16 @@ async function main() {
 
     if(process.platform==='win32')assert.equal(profileInUse(profile),true,'a running browser must be detected');
 
-    await page.goto(base+'/csp');
-    const csp=await captureBuffer(page,args,{rect:{x:5,y:5,width:200,height:100}});
-    assert.deepEqual([csp.cssWidth,csp.cssHeight],[200,100],'region capture must work under a strict CSP');
+    const warnings=[];
+    const origWarn=console.warn;
+    console.warn=(...a)=>{warnings.push(a.join(' '));origWarn(...a);};
+    try {
+      await page.goto(base+'/csp');
+      const csp=await captureBuffer(page,args,{rect:{x:5,y:5,width:200,height:100}});
+      assert.deepEqual([csp.cssWidth,csp.cssHeight],[200,100],'region capture must work under a strict CSP');
+      assert.equal(warnings.some(w=>w.includes('缩放对齐保护')),false,
+        'native zoomed CDP capture already at 1.5x must not emit false fallback warnings');
+    } finally {console.warn=origWarn;}
 
     const outside=await captureBuffer(page,args,{rect:{x:-50,y:-30,width:200,height:100}});
     assert.deepEqual([outside.region.x,outside.region.y,outside.cssWidth,outside.cssHeight],[0,0,150,70],
@@ -86,7 +97,17 @@ async function main() {
     const component=await captureBuffer(page,args,{fullPage:true});
     assert.ok(component.cssHeight>=1500,'shadow DOM content must not be trimmed, got '+component.cssHeight);
 
+    await page.goto(base+'/canvas-full');
+    const canvasFull=await captureBuffer(page,args,{fullPage:true});
+    const inner=await page.evaluate(()=>({w:window.innerWidth,h:window.innerHeight}));
+    assert.ok(canvasFull.cssWidth>=inner.w-2&&canvasFull.cssHeight>=inner.h-2,
+      `full-viewport canvas must not be cropped to badge size, got ${canvasFull.cssWidth}x${canvasFull.cssHeight}`);
+
     await page.goto(base+'/evil');
+    await page.locator('#hd-assistant-root').waitFor();
+    const hideBtn=page.locator('#hd-assistant-root button[title="隐藏/展开工具栏"]');
+    await hideBtn.evaluate(el=>el.click());
+    assert.equal(await hideBtn.textContent(),'—','synthetic click must not collapse the toolbar');
     const button=page.getByRole('button',{name:'当前屏PNG'});
     await button.evaluate(el=>el.click());
     await page.waitForTimeout(200);
@@ -101,7 +122,7 @@ async function main() {
     const pdf=await snapshotPdf(page,args);
     assert.equal(fs.readFileSync(pdf.filePath).subarray(0,4).toString(),'%PDF');
     assert.equal(ctx.pages().length,before,'the PDF staging tab must be closed');
-    console.log('v2.2 regressions passed: CSP, zoomed full page, shadow DOM, region bounds, token protection.');
+    console.log('v2.3 regressions passed: CSP, zoomed full page, shadow DOM, full canvas, region bounds, overlay & token protection.');
   } finally {
     await ctx.close();
     server.close();
